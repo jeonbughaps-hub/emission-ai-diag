@@ -28,7 +28,7 @@ try:
     if U_HBG: BRAND_HEADER_BG = U_HBG
 except ImportError:
     def get_env_office(addr):
-        return "오창읍"
+        return "삼일동"
     def get_limit_ppm(ind):
         return "100ppm" if any(x in str(ind).upper() for x in ["3", "III", "Ⅲ", "4", "IV", "Ⅳ"]) else "50ppm"
 
@@ -372,26 +372,29 @@ class ProfessionalPDF(FPDF):
             
             for idx, (val, w) in enumerate(zip(values, col_widths)):
                 c_font = base_font_size
-                val_str = str(val)
+                val_str = str(val).strip()
+                header_name = str(headers[idx])
                 
-                if any(keyword in str(headers[idx]) for keyword in ["측정일", "구분", "점검 연도"]):
+                # 💡 측정일/연도는 공백 제거로 한 줄 유지, 구분은 자연스러운 줄바꿈 허용
+                if any(keyword in header_name for keyword in ["측정일", "점검 연도"]):
                     val_str = val_str.replace('\n', '').replace(' ', '').strip()
                     
                 tokens = val_str.replace('\n', ' ').split()
+                usable_w = w - 2 * pad_x
                 
-                while c_font > 5.0:
+                while c_font > 5.5:
                     self.set_font(fn, "", c_font)
-                    if any(self.get_string_width(tok) > w - 2 * pad_x for tok in tokens):
+                    if any(self.get_string_width(tok) > usable_w for tok in tokens):
                         c_font -= 0.5
                         continue
                     
-                    wrapped = self._wrap_text(val_str, w - 2 * pad_x, c_font)
-                    if len(wrapped) <= 3:
+                    wrapped = self._wrap_text(val_str, usable_w, c_font)
+                    if len(wrapped) <= 2:
                         break
                     c_font -= 0.5
                 
                 cell_fonts.append(c_font)
-                wrapped_cells.append(self._wrap_text(val_str, w - 2 * pad_x, c_font))
+                wrapped_cells.append(self._wrap_text(val_str, usable_w, c_font))
             
             row_h = max(10, max(len(lines) for lines in wrapped_cells) * line_h + 2 * pad_y)
 
@@ -409,7 +412,7 @@ class ProfessionalPDF(FPDF):
                 self.set_text_color(*COLOR_TEXT)
                 self.set_xy(x + pad_x, y + pad_y)
                 header_name = str(headers[idx])
-                align = "C" if any(k in header_name for k in ("판정", "등급", "우선순위", "결과", "확인", "기준")) else "L"
+                align = "C" if any(k in header_name for k in ("구분", "판정", "등급", "우선순위", "결과", "확인", "기준")) else "L"
                 self.multi_cell(width - 2 * pad_x, line_h, "\n".join(lines), 0, align)
                 x += width
             self.set_xy(x0, y + row_h)
@@ -664,7 +667,8 @@ def create_gov_report_pdf(ai_data: dict, user_info: dict, air_advice: str, air_d
          _record_value(p, "value"), _record_value(p, "limit"), _record_value(p, "result")]
         for p in _get_rows(data, "prevention")
     ]
-    pdf.draw_zebra_table(["구분", "측정일", "방지시설명", "결과", "기준", "판정"], prev_rows, [13, 27, 39, 50, 43, 18])
+    # 💡 [업데이트] 구분 컬럼 너비 확장(18)으로 텍스트 깨짐 방지 (총합 190)
+    pdf.draw_zebra_table(["구분", "측정일", "방지시설명", "결과", "기준", "판정"], prev_rows, [18, 25, 37, 49, 43, 18])
 
     cooling_rows = [
         [_record_value(p, "date"), _record_value(p, "facility"),
@@ -770,7 +774,7 @@ def create_gov_report_pdf(ai_data: dict, user_info: dict, air_advice: str, air_d
         ["□", "반기", "LDAR 점검, 누출 수리 및 재측정 기록 확인"],
         ["□", "연간", "보고서 제출 의무와 제출 기한 확인"],
     ]
-    pdf.draw_zebra_table(["확인", "주 주기", "점검 항목"], checklist, [20, 30, 140])
+    pdf.draw_zebra_table(["확인", "주기", "점검 항목"], checklist, [20, 30, 140])
 
     pdf.draw_sub_header("2) 점검 결과 기록 (사업장 보관용)")
     pdf.draw_zebra_table(
