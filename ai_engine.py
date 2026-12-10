@@ -119,6 +119,41 @@ def convert_and_mask_images(pdf_list):
     my_bar.empty()
     return all_images
 
+# 💡 [신규 추가] 방지시설 농도·효율 기준 파이썬 자동 검산 함수
+def _verify_prevention_results(parsed_data: dict, ppm_limit: float, eff_limit: float):
+    prev = parsed_data.get("prevention", {})
+    if not isinstance(prev, dict):
+        return
+    rows = prev.get("data", [])
+    if not isinstance(rows, list):
+        return
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        val_str = str(row.get("value", ""))
+        # 미가동, 철거 등 측정 수치가 없는 상태는 그대로 유지
+        if any(k in val_str for k in ["미가동", "철거", "미측정", "휴지"]):
+            continue
+
+        # 후단 농도 추출 (예: "후단: 102.0ppm" 또는 "102.0ppm")
+        after_match = re.search(r"후단\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)", val_str)
+        if not after_match:
+            after_match = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*ppm", val_str, re.IGNORECASE)
+
+        # 저감효율 추출 (예: "효율 92.4%")
+        eff_match = re.search(r"효율\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)\s*%", val_str)
+
+        if after_match:
+            after_val = float(after_match.group(1))
+            eff_val = float(eff_match.group(1)) if eff_match else None
+
+            if after_val < ppm_limit:
+                row["result"] = "적합"
+            elif eff_val is not None and eff_val >= eff_limit:
+                row["result"] = "적합"
+            else:
+                row["result"] = "부적합"
+
 def analyze_log_compliance(measure_images, user_industry: str, vector_db):
     api_key = get_api_key()
     if not api_key: 
@@ -130,12 +165,12 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
     industry_str = str(user_industry).upper()
     if any(x in industry_str for x in ["3", "III", "Ⅲ", "4", "IV", "Ⅳ"]):
         limit_text = "100ppm 미만 또는 저감효율 80% 이상"
-        ppm_limit = "100"
-        eff_limit = "80"
+        ppm_limit = 100.0
+        eff_limit = 80.0
     else:
         limit_text = "50ppm 미만 또는 저감효율 90% 이상"
-        ppm_limit = "50"
-        eff_limit = "90"
+        ppm_limit = 50.0
+        eff_limit = 90.0
         
     current_time = datetime.now().strftime("%Y-%m-%d %H:%M")
 
@@ -148,7 +183,6 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
         except:
             retrieved_knowledge = ""
 
-    # 💡 JSON 파싱 오류를 원천 차단하기 위해 스키마 정의를 추가
     response_schema = {
         "type": "object",
         "properties": {
@@ -251,17 +285,21 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
 [★ 최우선 지시사항 : 데이터 100% 전수조사 추출 ★]
 1. 첨부된 모든 문서/이미지를 스캔하여 아래 데이터를 찾아 배열에 담으세요.
 
-2. 방지시설 농도 (prevention): 문서에 기록된 '실제 측정일자', '시설명', '측정결과(전단/후단)' 값을 추출하세요.
+2. 방지시설 농도 (prevention): 문서에 기록된 '구분', '실제 측정일자', '시설명', '측정결과(전단/후단)' 값을 추출하세요.
+   - 🚨 구분(period) 표기 규칙: 연도는 측정일(date)에 들어가므로 구분에는 반드시 "상반기", "하반기", "반기", "정기" 등 3글자 이내로 간결하게 적으세요. ("2025년 상반기"처럼 연도를 붙이지 마세요.)
    - 🚨 시설명 텍스트 정제: PDF 인식 오류로 글자가 깨진 경우 문맥에 맞게 깔끔한 이름으로 정제하세요.
    - 🚨 날짜(date) 추출 경고: 해당 데이터의 '실제 측정 연도와 월'을 혼동하지 마세요.
    - 🚨 결과(value) 양식: 전·후단 측정 시 "전단: OOppm, 후단: OOppm (효율 OO%)", 후단만 측정 시 "후단: OOppm"
-   - 🚨 저감효율 예외 판정: 측정값이 {ppm_limit}ppm을 초과하더라도, 문서상 '저감효율'이 {eff_limit}% 이상인 경우 최종 판정(result)은 반드시 '적합'으로 처리하세요.
+   - 🚨 적합/부적합 엄격 판정 규칙:
+     > 후단 농도가 {int(ppm_limit)}ppm 미만이면 "적합"
+     > 후단 농도가 {int(ppm_limit)}ppm 이상이더라도, 문서상 '저감효율'이 {int(eff_limit)}% 이상이면 "적합"
+     > 후단 농도가 {int(ppm_limit)}ppm 이상이고 저감효율 {int(eff_limit)}% 이상을 충족하지 못하거나(또는 후단만 측정되어 효율이 없는 경우) 반드시 "부적합"으로 판정하세요. 절대 "적합"으로 처리하지 마세요.
 
 3. LDAR 누출 점검 (ldar): 문서에 '실제로 기록되어 있는 연도별' 점검 실적을 추출하세요. 
-   - 🚨 연도 환각 엄격 금지: 업로드된 문서에 존재하는 연도(예: 23~25년)의 데이터만 추출하세요. 문서에 없는 과거 연도(예: 2022년 등)는 절대 임의로 지어내어 생성하지 마십시오.
+   - 🚨 연도 환각 엄격 금지: 업로드된 문서에 존재하는 연도의 데이터만 추출하세요. 문서에 없는 과거 연도는 절대 임의로 지어내지 마십시오.
    - 🚨 연도별 데이터 합산(Aggregation) 필수: 동일 연도에 여러 공정/시설의 점검 기록이 여러 줄로 나뉘어 있다면, 반드시 해당 연도의 '대상 개소(target_count)'와 '누출 수(leak_count)'를 모두 더하여 연도별로 딱 1개의 객체(행)만 생성하세요.
-   - 🚨 비산누출시설 판정(result) 핵심 규칙 🚨:
-     > 누출 수(leak_count)가 0건이면 "누출 없음"으로 기록하고 무조건 "적합" 판정하세요. 절대 누출이 발생했다고 지어내지 마세요.
+   - 🚨 비산누출시설 판정(result) 핵심 규칙:
+     > 누출 수(leak_count)가 0건이면 "누출 없음"으로 기록하고 무조건 "적합" 판정하세요.
      > 누출 수(leak_count)가 1건 이상 발생했더라도, '누출발생 시점으로 30일 이내 재조치 완료 후 운영기록부 기록' 내용이 확인되면 최종 판정은 반드시 "적합"으로 처리하세요.
 
 [🚨 냉각탑 및 열교환기 정밀 분석 필수 - 환각 엄격 금지 🚨]
@@ -269,7 +307,7 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
 - ❗️만약 관련 기록이 전혀 없다면, 절대 지어내지 말고 `cooling` 배열을 빈 배열(`[]`)로 비워두세요.
 
 [🚫 강력한 환각(Hallucination) 방지 지시사항 🚫]
-서술형 종합 의견(overall_opinion)을 작성할 때, 누출 수(leak_count)가 0건인데도 "누출이 발생했다"고 반대로 적거나, 문서에 없는 과거 연도를 언급하는 치명적인 환각을 절대 저지르지 마세요.
+서술형 종합 의견(overall_opinion)을 작성할 때, 기준 초과(부적합) 건이 있다면 반드시 그 사실을 명확히 언급하고, 누출 수(leak_count)가 0건인데도 "누출이 발생했다"고 반대로 적거나 문서에 없는 과거 연도를 언급하는 환각을 절대 저지르지 마세요.
 
 [★ 지식베이스 ★]
 {retrieved_knowledge if retrieved_knowledge else "기본 환경 지식 활용"}
@@ -287,6 +325,10 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
         
         raw_text = response.text.strip()
         parsed_data = json.loads(raw_text)
+        
+        # 💡 [적용] 방지시설 기준 초과 여부 파이썬 자동 검산
+        _verify_prevention_results(parsed_data, ppm_limit, eff_limit)
+        
         return {"parsed": parsed_data, "raw": raw_text}
     
     except Exception as e:
