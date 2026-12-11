@@ -126,9 +126,22 @@ def _normalize_date(date_str: str) -> str:
         return f"{yr}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
     return s
 
-# 💡 방지시설 데이터 정제, 중복 제거 및 기준 초과 자동 검산
+# 💡 시설명 정규화 키 추출 ("인쇄공정 흡착에 의한 시설 (AC-01)" / "흡착에 의한 시설(AC-01)" -> "AC-01")
+def _facility_key(facility: str) -> str:
+    f = str(facility or "").strip().upper()
+    code_match = re.search(r"\b([A-Z]{1,4}\s*-?\s*\d{1,4})\b", f)
+    if code_match:
+        return re.sub(r"\s+", "", code_match.group(1))
+    num_match = re.search(r"(도장시설|흡착|연소|방지시설)[^\d]*(\d+)", f)
+    if num_match:
+        return f"{num_match.group(1)}-{num_match.group(2)}"
+    return re.sub(r"\s+", "", f)
+
+# 💡 방지시설 데이터 정제, 중복·교차 추출 제거 및 기준 초과 자동 검산
 def _verify_and_clean_prevention(rows: list, ppm_limit: float, eff_limit: float, limit_text: str) -> list:
-    by_key = {}
+    candidates = []
+    seen_date_val = {}
+
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -170,21 +183,52 @@ def _verify_and_clean_prevention(rows: list, ppm_limit: float, eff_limit: float,
             "facility": facility or "방지시설",
             "value": val_str,
             "limit": limit_text,
-            "result": result
+            "result": result,
+            "_fac_key": _facility_key(facility),
+            "_after_key": after_key
         }
 
-        # 동일 날짜 + 동일 후단 수치 중복 시(요약표 vs 상세 성적서) 더 구체적인 시설명 우선 유지
-        dedup_key = (date_norm, after_key)
-        if dedup_key not in by_key:
-            by_key[dedup_key] = item
+        # 1차 중복 제거: 동일 날짜 + 동일 수치 (요약표 vs 상세 성적서)
+        dv_key = (date_norm, after_key)
+        if dv_key not in seen_date_val:
+            seen_date_val[dv_key] = item
         else:
-            prev_fac = by_key[dedup_key]["facility"]
-            if ("여과" in prev_fac or "방지시설" == prev_fac) and ("도장" in facility or len(facility) > len(prev_fac)):
-                by_key[dedup_key] = item
+            prev_fac = seen_date_val[dv_key]["facility"]
+            if len(facility) > len(prev_fac):
+                seen_date_val[dv_key] = item
 
-    cleaned = list(by_key.values())
-    cleaned.sort(key=lambda x: (x["date"], x["facility"]))
-    return cleaned
+    candidates = list(seen_date_val.values())
+
+    # 2차 중복 제거: 동일 날짜 + 동일 시설코드(예: AC-01)에 복수 수치가 붙은 교차 중복 제거
+    final_list = []
+    used_date_fac = set()
+    used_year_fac_val = set()
+
+    for item in candidates:
+        yr = item["date"][:4] if len(item["date"]) >= 4 else ""
+        df_key = (item["date"], item["_fac_key"])
+        yfv_key = (yr, item["_fac_key"], item["_after_key"])
+
+        if df_key in used_date_fac:
+            continue
+        if yr and yfv_key in used_year_fac_val:
+            continue
+
+        used_date_fac.add(df_key)
+        if yr:
+            used_year_fac_val.add(yfv_key)
+
+        final_list.append({
+            "period": item["period"],
+            "date": item["date"],
+            "facility": item["facility"],
+            "value": item["value"],
+            "limit": item["limit"],
+            "result": item["result"]
+        })
+
+    final_list.sort(key=lambda x: (x["date"], x["facility"]))
+    return final_list
 
 # 💡 LDAR 연도별 병합 및 중복 제거
 def _merge_ldar(rows: list) -> list:
@@ -361,9 +405,12 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
     extract_prompt = f"""당신은 환경부 비산배출시설 기술진단 전문 AI입니다. (시점: {current_time})
 대상 업종: {user_industry} | 적용 배출기준: {limit_text}
 
-[★ 최우선 지시사항 : 첨부된 페이지에서 연도 누락 없이 100% 추출 ★]
+[★ 최우선 지시사항 : 첨부된 페이지에서 연도 누락·중복 없이 정확히 추출 ★]
 1. 방지시설 배출농도 (prevention):
-   - 상세 '대기 측정기록부'나 '운영기록부'뿐만 아니라, **'연간 점검보고서(별지 제20호의6서식)'의 ② 비산배출시설별 운영기록부 요약 내용 표**에 적힌 과거 연도(2023년, 2024년 등) 측정일과 후단 농도도 단 한 건도 빠짐없이 전부 추출하세요. (THC 측정기기 정도검사 결과 및 15초 간격 로깅 데이터 개별 행은 제외)
+   - 상세 '대기 측정기록부'나 '운영기록부', '연간 점검보고서(별지 제20호의6서식)'의 ② 요약표에서 측정일과 농도를 추출하세요. (THC 측정기기 정도검사 결과 및 15초 간격 로깅 데이터 개별 행은 제외)
+   - 🚨 중복 및 교차 매칭 엄격 금지:
+     > 한 표에 상반기(예: 5월)와 하반기(예: 12월) 측정일과 결과가 함께 적혀 있을 때, 각 날짜에 해당하는 실제 수치 1개만 정확히 연결하세요. 상반기 수치를 하반기 날짜에 중복 기입하거나 반대로 뒤섞지 마세요.
+     > 동일한 날짜에 동일한 시설(예: AC-01)은 반드시 1건만 추출하세요.
    - 구분(period): "상반기", "하반기", "반기", "정기" 등 3글자 이내로 간결하게 적으세요.
    - 측정일(date): 반드시 "YYYY-MM-DD" 형식으로 적으세요. (예: 23.11.17 -> 2023-11-17)
    - 결과(value):
@@ -381,7 +428,7 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
 """
 
     all_prev, all_ldar, all_cooling = [], [], []
-    chunk_size = 6  # 💡 6페이지씩 분할 스캔하여 뒷페이지(23~24년 요약표) 누락 원천 차단
+    chunk_size = 6
 
     try:
         total_pages = len(measure_images)
@@ -401,12 +448,10 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
             all_ldar.extend(chunk_data.get("ldar", []))
             all_cooling.extend(chunk_data.get("cooling", []))
 
-        # 💡 파이썬 후처리: 병합, 중복 제거, 날짜순 정렬, 기준 자동 검산
         final_prev = _verify_and_clean_prevention(all_prev, ppm_limit, eff_limit, limit_text)
         final_ldar = _merge_ldar(all_ldar)
         final_cooling = _clean_cooling(all_cooling)
 
-        # 💡 2단계: 최종 병합된 팩트 데이터만을 기반으로 점수·위험도·로드맵·종합의견 생성
         merged_facts = json.dumps({
             "prevention": final_prev,
             "ldar": final_ldar,
@@ -423,7 +468,7 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
 {retrieved_knowledge if retrieved_knowledge else "기본 환경 지식 활용"}
 
 위 팩트 데이터만을 바탕으로 종합 점수(scores), 위험도 평가(risk_matrix), 단계별 개선 로드맵(improvement_roadmap), 종합 의견(overall_opinion)을 작성하세요.
-- 추출된 모든 연도(예: 2023년~2025년)의 추이를 빠짐없이 반영하세요.
+- 추출된 모든 연도의 추이를 빠짐없이 반영하세요.
 - 부적합 건이 있다면 반드시 종합 의견과 위험도에 명확히 명시하세요.
 - 문서에 없는 연도나 누출 이력을 절대 지어내지 마세요.
 """
