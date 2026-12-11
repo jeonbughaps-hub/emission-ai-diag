@@ -115,7 +115,6 @@ def convert_and_mask_images(pdf_list):
     my_bar.empty()
     return all_images
 
-# 💡 날짜 정규화 (23.11.17 / 2025,10,22 -> 2023-11-17 / 2025-10-22)
 def _normalize_date(date_str: str) -> str:
     s = str(date_str or "").strip()
     m = re.search(r"(\d{2,4})\s*[-.,/년]\s*(\d{1,2})\s*[-.,/월]\s*(\d{1,2})", s)
@@ -126,7 +125,6 @@ def _normalize_date(date_str: str) -> str:
         return f"{yr}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
     return s
 
-# 💡 시설명 정규화 키 추출 ("인쇄공정 흡착에 의한 시설 (AC-01)" / "흡착에 의한 시설(AC-01)" -> "AC-01")
 def _facility_key(facility: str) -> str:
     f = str(facility or "").strip().upper()
     code_match = re.search(r"\b([A-Z]{1,4}\s*-?\s*\d{1,4})\b", f)
@@ -137,10 +135,16 @@ def _facility_key(facility: str) -> str:
         return f"{num_match.group(1)}-{num_match.group(2)}"
     return re.sub(r"\s+", "", f)
 
-# 💡 방지시설 데이터 정제, 중복·교차 추출 제거 및 기준 초과 자동 검산
-def _verify_and_clean_prevention(rows: list, ppm_limit: float, eff_limit: float, limit_text: str) -> list:
-    candidates = []
-    seen_date_val = {}
+def _postprocess_prevention(parsed_data: dict, ppm_limit: float, eff_limit: float, limit_text: str):
+    prev = parsed_data.get("prevention", {})
+    if not isinstance(prev, dict):
+        return
+    rows = prev.get("data", [])
+    if not isinstance(rows, list):
+        return
+
+    cleaned = []
+    seen_date_fac = set()
 
     for row in rows:
         if not isinstance(row, dict):
@@ -158,8 +162,14 @@ def _verify_and_clean_prevention(rows: list, ppm_limit: float, eff_limit: float,
         period = str(row.get("period", "반기")).strip()
         period = re.sub(r"\d{2,4}\s*년\s*", "", period).strip() or "반기"
 
+        # 동일 날짜 + 동일 시설코드 중복 제거
+        fac_key = _facility_key(facility)
+        df_key = (date_norm, fac_key)
+        if df_key in seen_date_fac:
+            continue
+        seen_date_fac.add(df_key)
+
         result = str(row.get("result", "적합")).strip()
-        after_key = val_str
         if not any(k in val_str for k in ["미가동", "철거", "미측정", "휴지"]):
             after_match = re.search(r"후단\s*[:：]?\s*([0-9]+(?:\.[0-9]+)?)", val_str)
             if not after_match:
@@ -168,7 +178,6 @@ def _verify_and_clean_prevention(rows: list, ppm_limit: float, eff_limit: float,
 
             if after_match:
                 after_val = float(after_match.group(1))
-                after_key = f"{after_val:.2f}"
                 eff_val = float(eff_match.group(1)) if eff_match else None
                 if after_val < ppm_limit:
                     result = "적합"
@@ -177,115 +186,17 @@ def _verify_and_clean_prevention(rows: list, ppm_limit: float, eff_limit: float,
                 else:
                     result = "부적합"
 
-        item = {
+        cleaned.append({
             "period": period,
             "date": date_norm,
             "facility": facility or "방지시설",
             "value": val_str,
             "limit": limit_text,
-            "result": result,
-            "_fac_key": _facility_key(facility),
-            "_after_key": after_key
-        }
-
-        # 1차 중복 제거: 동일 날짜 + 동일 수치 (요약표 vs 상세 성적서)
-        dv_key = (date_norm, after_key)
-        if dv_key not in seen_date_val:
-            seen_date_val[dv_key] = item
-        else:
-            prev_fac = seen_date_val[dv_key]["facility"]
-            if len(facility) > len(prev_fac):
-                seen_date_val[dv_key] = item
-
-    candidates = list(seen_date_val.values())
-
-    # 2차 중복 제거: 동일 날짜 + 동일 시설코드(예: AC-01)에 복수 수치가 붙은 교차 중복 제거
-    final_list = []
-    used_date_fac = set()
-    used_year_fac_val = set()
-
-    for item in candidates:
-        yr = item["date"][:4] if len(item["date"]) >= 4 else ""
-        df_key = (item["date"], item["_fac_key"])
-        yfv_key = (yr, item["_fac_key"], item["_after_key"])
-
-        if df_key in used_date_fac:
-            continue
-        if yr and yfv_key in used_year_fac_val:
-            continue
-
-        used_date_fac.add(df_key)
-        if yr:
-            used_year_fac_val.add(yfv_key)
-
-        final_list.append({
-            "period": item["period"],
-            "date": item["date"],
-            "facility": item["facility"],
-            "value": item["value"],
-            "limit": item["limit"],
-            "result": item["result"]
+            "result": result
         })
 
-    final_list.sort(key=lambda x: (x["date"], x["facility"]))
-    return final_list
-
-# 💡 LDAR 연도별 병합 및 중복 제거
-def _merge_ldar(rows: list) -> list:
-    by_year = {}
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        year_m = re.search(r"(20\d{2})", str(row.get("year", "")))
-        if not year_m:
-            continue
-        yr = year_m.group(1)
-        if yr not in by_year:
-            by_year[yr] = {
-                "year": yr,
-                "target_count": str(row.get("target_count", "-")).strip(),
-                "leak_count": str(row.get("leak_count", "0")).strip(),
-                "leak_rate": str(row.get("leak_rate", "-")).strip(),
-                "recheck_done": str(row.get("recheck_done", "누출 없음")).strip(),
-                "result": str(row.get("result", "적합")).strip()
-            }
-        else:
-            prev_t = re.sub(r"[^0-9]", "", by_year[yr]["target_count"])
-            curr_t = re.sub(r"[^0-9]", "", str(row.get("target_count", "")))
-            if curr_t and (not prev_t or int(curr_t) > int(prev_t)):
-                by_year[yr]["target_count"] = curr_t
-            prev_l = re.sub(r"[^0-9]", "", by_year[yr]["leak_count"])
-            curr_l = re.sub(r"[^0-9]", "", str(row.get("leak_count", "")))
-            if curr_l and (not prev_l or int(curr_l) > int(prev_l)):
-                by_year[yr]["leak_count"] = curr_l
-                by_year[yr]["recheck_done"] = str(row.get("recheck_done", by_year[yr]["recheck_done"])).strip()
-                by_year[yr]["result"] = str(row.get("result", by_year[yr]["result"])).strip()
-
-    return [by_year[k] for k in sorted(by_year.keys())]
-
-# 💡 냉각탑/열교환기 중복 제거 및 날짜순 정렬
-def _clean_cooling(rows: list) -> list:
-    cleaned = []
-    seen = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        date_norm = _normalize_date(row.get("date", ""))
-        facility = str(row.get("facility", "")).strip()
-        val_str = str(row.get("value", "")).strip()
-        key = (date_norm, facility, val_str)
-        if key in seen or (not date_norm and not facility):
-            continue
-        seen.add(key)
-        cleaned.append({
-            "date": date_norm,
-            "facility": facility,
-            "value": val_str,
-            "limit": str(row.get("limit", "50ppm 미만")).strip(),
-            "result": str(row.get("result", "적합")).strip()
-        })
     cleaned.sort(key=lambda x: (x["date"], x["facility"]))
-    return cleaned
+    parsed_data["prevention"]["data"] = cleaned
 
 def analyze_log_compliance(measure_images, user_industry: str, vector_db):
     api_key = get_api_key()
@@ -316,53 +227,7 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
         except:
             retrieved_knowledge = ""
 
-    extract_schema = {
-        "type": "object",
-        "properties": {
-            "prevention": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "period": {"type": "string"},
-                        "date": {"type": "string"},
-                        "facility": {"type": "string"},
-                        "value": {"type": "string"},
-                        "result": {"type": "string"}
-                    }
-                }
-            },
-            "ldar": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "year": {"type": "string"},
-                        "target_count": {"type": "string"},
-                        "leak_count": {"type": "string"},
-                        "leak_rate": {"type": "string"},
-                        "recheck_done": {"type": "string"},
-                        "result": {"type": "string"}
-                    }
-                }
-            },
-            "cooling": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "date": {"type": "string"},
-                        "facility": {"type": "string"},
-                        "value": {"type": "string"},
-                        "limit": {"type": "string"},
-                        "result": {"type": "string"}
-                    }
-                }
-            }
-        }
-    }
-
-    summary_schema = {
+    response_schema = {
         "type": "object",
         "properties": {
             "scores": {
@@ -373,6 +238,62 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
                     "ldar_score": {"type": "object", "properties": {"score": {"type": "integer"}, "grade": {"type": "string"}}},
                     "record_score": {"type": "object", "properties": {"score": {"type": "integer"}, "grade": {"type": "string"}}},
                     "overall_score": {"type": "object", "properties": {"score": {"type": "integer"}, "grade": {"type": "string"}}}
+                }
+            },
+            "prevention": {
+                "type": "object",
+                "properties": {
+                    "data": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "period": {"type": "string"},
+                                "date": {"type": "string"},
+                                "facility": {"type": "string"},
+                                "value": {"type": "string"},
+                                "limit": {"type": "string"},
+                                "result": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            },
+            "ldar": {
+                "type": "object",
+                "properties": {
+                    "data": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "year": {"type": "string"},
+                                "target_count": {"type": "string"},
+                                "leak_count": {"type": "string"},
+                                "leak_rate": {"type": "string"},
+                                "recheck_done": {"type": "string"},
+                                "result": {"type": "string"}
+                            }
+                        }
+                    }
+                }
+            },
+            "cooling": {
+                "type": "object",
+                "properties": {
+                    "data": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "date": {"type": "string"},
+                                "facility": {"type": "string"},
+                                "value": {"type": "string"},
+                                "limit": {"type": "string"},
+                                "result": {"type": "string"}
+                            }
+                        }
+                    }
                 }
             },
             "risk_matrix": {
@@ -402,97 +323,57 @@ def analyze_log_compliance(measure_images, user_industry: str, vector_db):
         }
     }
 
-    extract_prompt = f"""당신은 환경부 비산배출시설 기술진단 전문 AI입니다. (시점: {current_time})
+    prompt = f"""당신은 환경부 비산배출시설 기술진단 전문 AI입니다. (시점: {current_time})
 대상 업종: {user_industry} | 적용 배출기준: {limit_text}
 
-[★ 최우선 지시사항 : 첨부된 페이지에서 연도 누락·중복 없이 정확히 추출 ★]
-1. 방지시설 배출농도 (prevention):
-   - 상세 '대기 측정기록부'나 '운영기록부', '연간 점검보고서(별지 제20호의6서식)'의 ② 요약표에서 측정일과 농도를 추출하세요. (THC 측정기기 정도검사 결과 및 15초 간격 로깅 데이터 개별 행은 제외)
-   - 🚨 중복 및 교차 매칭 엄격 금지:
-     > 한 표에 상반기(예: 5월)와 하반기(예: 12월) 측정일과 결과가 함께 적혀 있을 때, 각 날짜에 해당하는 실제 수치 1개만 정확히 연결하세요. 상반기 수치를 하반기 날짜에 중복 기입하거나 반대로 뒤섞지 마세요.
-     > 동일한 날짜에 동일한 시설(예: AC-01)은 반드시 1건만 추출하세요.
-   - 구분(period): "상반기", "하반기", "반기", "정기" 등 3글자 이내로 간결하게 적으세요.
-   - 측정일(date): 반드시 "YYYY-MM-DD" 형식으로 적으세요. (예: 23.11.17 -> 2023-11-17)
-   - 결과(value):
-     > 전단과 후단이 모두 측정된 경우: "전단: OOppm, 후단: OOppm (효율 OO%)"
+[★ 최우선 지시사항 : 전체 문서 전수조사 및 정확한 매칭 ★]
+1. 첨부된 모든 문서/이미지를 처음부터 끝까지 빠짐없이 스캔하여 모든 연도의 데이터를 추출하세요. (연간 점검보고서 ② 요약표와 운영기록부, 대기 측정기록부 모두 확인하되, 동일 측정 건은 중복 추출하지 말고 1건만 추출)
+
+2. 방지시설 농도 (prevention):
+   - 🚨 상·하반기 슬래시(/) 표기 오인 엄격 금지 (매우 중요):
+     > 표에 측정일이나 결과가 `2023.06.26 / 2023.12.26` 및 `1.9 / 4.4` (또는 `23.1 / 56.7`)처럼 슬래시(`/`)로 두 개가 병기된 경우, 이것은 **전단/후단이 아니라 상반기(1차) 후단 농도와 하반기(2차) 후단 농도**입니다.
+     > 문서에 명시적으로 '전단', '후단' 또는 '처리효율(%)'이 적혀 있는 경우에만 전·후단으로 기록하세요. 슬래시(`/`)로 된 상·하반기 수치를 절대 `전단: 1.9ppm, 후단: 4.4ppm`으로 합쳐 적지 말고, 상반기 날짜에는 `후단: 1.9ppm`, 하반기 날짜에는 `후단: 4.4ppm`으로 각각 분리하여 1건씩 넣으세요.
+   - 🚨 중복 추출 금지: 동일한 날짜에 동일한 시설(예: AC-01)은 반드시 1건만 추출하세요. 요약표와 운영기록부에 같은 측정값이 중복 등장하면 1건만 남기세요.
+   - 🚨 구분(period): "상반기", "하반기", "반기", "정기" 등 3글자 이내로 간결하게 적으세요.
+   - 🚨 측정일(date): 반드시 "YYYY-MM-DD" 형식으로 적으세요. (예: 23.11.17 -> 2023-11-17)
+   - 🚨 결과(value) 양식:
+     > 전단과 후단이 실제로 모두 측정된 경우: "전단: OOppm, 후단: OOppm (효율 OO%)"
      > 후단만 측정된 경우: "후단: OOppm" (※ "전단: -," 같은 불필요한 문구 금지)
-   - 판정(result): 후단 {int(ppm_limit)}ppm 미만 또는 저감효율 {int(eff_limit)}% 이상이면 "적합", 그 외 기준 초과 시 반드시 "부적합".
+   - 🚨 적합/부적합 엄격 판정:
+     > 후단 {int(ppm_limit)}ppm 미만 또는 저감효율 {int(eff_limit)}% 이상이면 "적합", 그 외 기준 초과 시 반드시 "부적합".
 
-2. LDAR 누출 점검 (ldar):
-   - 첨부된 페이지에 실제 LDAR 점검 기록이 있는 연도만 추출하세요. (기록이 없으면 빈 배열 `[]`)
+3. LDAR 누출 점검 (ldar):
+   - 문서에 실제로 기록된 연도만 추출하세요. (없는 연도 지어내기 금지)
    - 동일 연도에 여러 공정이 있으면 대상 개소와 누출 수를 합산하여 연도별 1개 객체만 생성하세요.
-   - 누출 0건 또는 누출발생 시점 30일 이내 재조치 완료 시 "적합".
+   - 누출 0건 또는 누출발생 시점 30일 이내 재조치 완료 후 운영기록부 기록 시 "적합".
 
-3. 냉각탑 및 열교환기 (cooling):
+4. 냉각탑 및 열교환기 (cooling):
    - 실제 점검 기록이 있는 경우에만 추출하고, 없으면 빈 배열 `[]`.
-"""
 
-    all_prev, all_ldar, all_cooling = [], [], []
-    chunk_size = 6
+[🚫 환각 방지]
+종합 의견(overall_opinion)은 추출된 실제 데이터만을 기반으로 작성하고, 부적합 건이 있으면 반드시 명시하세요.
 
-    try:
-        total_pages = len(measure_images)
-        for start_idx in range(0, total_pages, chunk_size):
-            chunk_imgs = measure_images[start_idx:start_idx + chunk_size]
-            res = client.models.generate_content(
-                model='gemini-2.5-flash',
-                contents=[extract_prompt] + chunk_imgs,
-                config=types.GenerateContentConfig(
-                    temperature=0.0,
-                    response_mime_type="application/json",
-                    response_schema=extract_schema
-                )
-            )
-            chunk_data = json.loads(res.text.strip())
-            all_prev.extend(chunk_data.get("prevention", []))
-            all_ldar.extend(chunk_data.get("ldar", []))
-            all_cooling.extend(chunk_data.get("cooling", []))
-
-        final_prev = _verify_and_clean_prevention(all_prev, ppm_limit, eff_limit, limit_text)
-        final_ldar = _merge_ldar(all_ldar)
-        final_cooling = _clean_cooling(all_cooling)
-
-        merged_facts = json.dumps({
-            "prevention": final_prev,
-            "ldar": final_ldar,
-            "cooling": final_cooling
-        }, ensure_ascii=False)
-
-        summary_prompt = f"""당신은 환경부 비산배출시설 기술진단 전문 AI입니다. (시점: {current_time})
-대상 업종: {user_industry} | 적용 배출기준: {limit_text}
-
-아래는 첨부 문서 전체에서 추출·검증된 100% 팩트 데이터입니다.
-{merged_facts}
-
-[지식베이스 참고]
+[★ 지식베이스 ★]
 {retrieved_knowledge if retrieved_knowledge else "기본 환경 지식 활용"}
-
-위 팩트 데이터만을 바탕으로 종합 점수(scores), 위험도 평가(risk_matrix), 단계별 개선 로드맵(improvement_roadmap), 종합 의견(overall_opinion)을 작성하세요.
-- 추출된 모든 연도의 추이를 빠짐없이 반영하세요.
-- 부적합 건이 있다면 반드시 종합 의견과 위험도에 명확히 명시하세요.
-- 문서에 없는 연도나 누출 이력을 절대 지어내지 마세요.
 """
-        summary_res = client.models.generate_content(
+    try:
+        response = client.models.generate_content(
             model='gemini-2.5-flash',
-            contents=[summary_prompt],
+            contents=[prompt] + measure_images,
             config=types.GenerateContentConfig(
                 temperature=0.0,
                 response_mime_type="application/json",
-                response_schema=summary_schema
+                response_schema=response_schema
             )
         )
-        summary_data = json.loads(summary_res.text.strip())
 
-        parsed_data = {
-            "scores": summary_data.get("scores", {}),
-            "prevention": {"data": final_prev},
-            "ldar": {"data": final_ldar},
-            "cooling": {"data": final_cooling},
-            "risk_matrix": summary_data.get("risk_matrix", []),
-            "improvement_roadmap": summary_data.get("improvement_roadmap", []),
-            "overall_opinion": summary_data.get("overall_opinion", "-")
-        }
-        return {"parsed": parsed_data, "raw": json.dumps(parsed_data, ensure_ascii=False)}
+        raw_text = response.text.strip()
+        parsed_data = json.loads(raw_text)
+
+        # 💡 파이썬 후처리: 날짜 통일, 중복 제거, 기준 초과 자동 검산
+        _postprocess_prevention(parsed_data, ppm_limit, eff_limit, limit_text)
+
+        return {"parsed": parsed_data, "raw": raw_text}
 
     except Exception as e:
         st.error(f"1단계 데이터 추출 중 오류 발생: {e}")
